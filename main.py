@@ -3,7 +3,7 @@ from datetime import datetime
 import numpy as np
 import cv2
 import argparse
-import os, sys
+import sys
 from tqdm import tqdm
 import model
 import dcgan
