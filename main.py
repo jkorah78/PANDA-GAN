@@ -1,41 +1,34 @@
 import traceback
 from datetime import datetime
-
 import numpy as np
 import cv2
-import matplotlib.pyplot as plt
 import argparse
 import os, sys
-import math
-
 from tqdm import tqdm
-
 import model
 import dcgan
 import load
-import time
 from tensorflow.keras.models import load_model
 import tensorflow as tf
 import mlflow
 import optuna
 
-mlflow.set_experiment("GASP")
+mlflow.set_experiment("PANDA_GAN")
 
-run_name = f"gan_run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+run_name = f"PANDA_GAN_run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 mlflow.start_run(run_name=run_name)
 
 
 
 
-def anomaly_detection(raster_files, valid_masks, args, g=None, d=None, out_path="outputs/similar.tif"):
+def anomaly_detection(raster_files, valid_masks, args, g=None, d=None):
 
-    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     print("\n" + "=" * 60)
     print("RUNNING ANOMALY DETECTION")
     print("=" * 60)
 
-    print("Building AnoGAN model...")
-    anogan_model = model.anomaly_detector(args, g=g, d=d)
+    print("Building the model...")
+    detector_model = model.anomaly_detector(args, g=g, d=d)
 
     print(f"Found {len(raster_files)} raster files")
 
@@ -43,7 +36,6 @@ def anomaly_detection(raster_files, valid_masks, args, g=None, d=None, out_path=
 
     for i, (patch, mask) in enumerate(zip(raster_files, valid_masks)):
         print(f"\n[{i + 1}/{len(raster_files)}] Processing raster {i}")
-        print(f"patch name is : raster_{i}")
 
         # patch is already (H, W, C) float32 — no need to reload
         x_in = patch.reshape(1, args.imgsize, args.imgsize, args.channels)
@@ -53,13 +45,12 @@ def anomaly_detection(raster_files, valid_masks, args, g=None, d=None, out_path=
 
         score, _ = model.compute_anomaly_score(
             args=args,
-            model=anogan_model,
+            model=detector_model,
             x=x_in,
             mask=mask,
-            iterations=2,
+            iterations=50,
             d=d,
-            verbose=1,
-            use_masking=False
+            verbose=1
         )
 
         all_scores[i] = score
@@ -72,91 +63,26 @@ def anomaly_detection(raster_files, valid_masks, args, g=None, d=None, out_path=
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
     # Save sorted scores to text file
-    with open(f"CornData/Ten_Runs_Results/5/corn_anomaly_scores_ranked_5_{timestamp}.txt", "w") as f:
+    with open(f"anomaly_scores_ranked_{timestamp}.txt", "w") as f:
         f.write("Rank\tIndex\tScore\n")
         f.write("-" * 40 + "\n")
-        for rank, (idx, score) in enumerate(ranked, start=1):
-            f.write(f"{rank}\t{idx}\t{score:.6f}\n")
+        for rank, (idx, sc) in enumerate(ranked, start=1):
+            f.write(f"{rank}\t{idx}\t{sc:.6f}\n")
 
     print("Saved ranked scores")
 
-    output_path = f"CornData/Ten_Runs_Results/5/Ablation-corn-top-anomalous_patches_5_{timestamp}.txt"
+    output_path = f"top-anomalous_patches_{timestamp}.txt"
     with open(output_path, 'w') as f:
-        for idx, score in ranked[:n_select]:
-            f.write(f"raster_{idx},{score:.6f}\n")
+        for idx, sc in ranked[:n_select]:
+            f.write(f"raster_{idx},{sc:.6f}\n")
 
     print(f"\nSelected {n_select} / {len(ranked)} most anomalous patches")
     print(f"Saved to {output_path}")
     print("=" * 60)
 
-    ano_score = ranked[0][1] if ranked else None
-    patch_scores = {f"raster_{k}": v for k, v in all_scores.items()}
-    original_hwC = None
-    similar_hwC = None
-    residual = None
-
-    return ano_score, patch_scores, original_hwC, similar_hwC, residual
-
-def analyze_patch_anomalies_detailed(original, generated, patch_scores, discriminator,
-                                     output_dir='outputs/detailed_analysis'):
-    """
-    Perform additional detailed analysis of patch anomalies.
-    Optional extended analysis function.
-    """
-    from patchGan import (
-        visualize_patch_scores,
-        visualize_patch_components,
-        visualize_anomalous_regions,
-        compute_patch_anomaly_scores
-    )
-
-    os.makedirs(output_dir, exist_ok=True)
-
-    print("\n" + "=" * 60)
-    print("DETAILED PATCH ANALYSIS")
-    print("=" * 60)
-
-    # Re-compute with different weighting schemes
-    weight_configs = [
-        (0.95, 0.05, "reconstruction_focused"),
-        (0.5, 0.5, "balanced"),
-        (0.1, 0.9, "discriminator_focused")
-    ]
-
-    for alpha, beta, label in weight_configs:
-        scores, comps = compute_patch_anomaly_scores(
-            original, generated, discriminator,
-            alpha=alpha, beta=beta
-        )
-
-        visualize_patch_scores(
-            scores,
-            title=f"Anomaly Scores ({label.replace('_', ' ').title()})",
-            save_path=f"{output_dir}/heatmap_{label}.png",
-            show=False
-        )
-        print(f"[saved] Heatmap with {label} weighting")
-
-    # Visualize with different thresholds
-    thresholds = [0.5, 0.7, 0.9]
-    for thresh in thresholds:
-        fig, axes, anom_mask = visualize_anomalous_regions(
-            original,
-            patch_scores,
-            threshold=thresh,
-            save_path=f"{output_dir}/overlay_thresh_{thresh:.1f}.png",
-            show=False
-        )
-        n_anomalies = anom_mask.sum()
-        print(f"[saved] Overlay with threshold={thresh:.1f} ({n_anomalies} anomalous pixels)")
-
-    print("=" * 60 + "\n")
-
 
 def run(args):
-    """
-    Main execution function.
-    """
+    """Load data and dispatch to train or score."""
     print("\n" + "=" * 70)
     print(f"Mode: {args.mode}")
     print(f"Image size: {args.imgsize}x{args.imgsize}")
@@ -164,154 +90,80 @@ def run(args):
     print(f"Latent dims: {args.zdims}")
     print("=" * 70 + "\n")
 
-    # ===== LOAD DATA =====
     print("Loading data...")
-    raster_files, valid_masks = load.load_raster_data(args.datapath, args.backgroundpath, args.imgsize,
-                                                      args.mode)
-    # ===== INITIALIZE DCGAN/PATCHGAN =====
-    print("\nInitializing GAN model...")
-    DCGAN = dcgan.DCGAN(args)
+    raster_files, valid_masks = load.load_raster_data(
+        args.datapath, args.backgroundpath, args.imgsize, args.mode)
 
-    # ===== TRAINING =====
     if args.mode == 'train':
+        train(args, raster_files, valid_masks)
 
-        print("\n" + "=" * 60)
-        print("TRAINING PATCHGAN")
-        print("=" * 60)
-
-        # Validate data
-        if raster_files is None or len(raster_files) == 0:
-            raise ValueError("No training data loaded! Check your datapath.")
-
-        # Train using the full training loop
-        # NOTE: dcgan.py needs a train_full() wrapper or we need to call train() in a loop
-        # For now, we'll implement the loop here
-
-        n_samples = raster_files.shape[0]
-        steps_per_epoch = max(1, n_samples // args.batchsize)
-
-        print(f"Training samples: {n_samples}")
-        print(f"Batch size: {args.batchsize}")
-        print(f"Steps per epoch: {steps_per_epoch}")
-        print(f"Epochs: {args.epoch}")
-        print(f"Total training steps: {args.epoch * steps_per_epoch}\n")
-
-        d_losses, g_losses = [], []
-
-        np.random.seed(args.seed)
-        tf.random.set_seed(args.seed)
-
-        for epoch in range(args.epoch):
-            print(f"\nEpoch {epoch + 1}/{args.epoch}")
-
-            # Shuffle data
-            np.random.seed(args.seed + epoch)
-            indices = np.random.permutation(n_samples)
-            X_shuffled = raster_files[indices]
-
-            masks_shuffled = valid_masks[indices]
-
-            epoch_d_losses, epoch_g_losses = [], []
-
-            # Progress bar for this epoch
-            pbar = tqdm(range(steps_per_epoch), desc=f"Epoch {epoch + 1}")
-
-            for step in pbar:
-                batch_start = step * args.batchsize
-                batch_end = min(batch_start + args.batchsize, n_samples)
-
-                if batch_end - batch_start < args.batchsize // 2:
-                    # Skip incomplete batches at end
-                    continue
-
-                x_batch = X_shuffled[batch_start:batch_end]
-                mask_batch = masks_shuffled[batch_start:batch_end]
-                # Call training step (single batch)
-                d_loss, g_loss = DCGAN.train(x_batch, mask_batch, l1_weight=0.5, g_steps=args.g_steps, use_masking=True)
-
-                # # global_step = epoch * len(dataloader) + epoch
-
-                epoch_d_losses.append(float(d_loss))
-                epoch_g_losses.append(float(g_loss))
-
-                # Update progress bar
-                pbar.set_postfix({
-                    'D': f'{d_loss:.4f}',
-                    'G': f'{g_loss:.4f}'
-                })
-
-            # Epoch summary
-            avg_d = np.mean(epoch_d_losses)
-            avg_g = np.mean(epoch_g_losses)
-            d_losses.extend(epoch_d_losses)
-            g_losses.extend(epoch_g_losses)
-            mlflow.log_metric("g_loss", avg_g, step=epoch)
-            mlflow.log_metric("d_loss", avg_d, step=epoch)
-
-            print(f"Epoch {epoch + 1} complete - Avg D: {avg_d:.4f}, Avg G: {avg_g:.4f}")
-
-
-
-        # Final save
-        print("\nTraining complete! Saving final models...")
-        # os.makedirs('CornData/savedModels/', exist_ok=True)
-        DCGAN.g.save(f'CornData/Ten_Saved_Models/10/generator_{datetime.now().strftime("%Y%m%d_%H%M%S")}.h5')
-        DCGAN.d.save(f'CornData/Ten_Saved_Models/10/discriminator_{datetime.now().strftime("%Y%m%d_%H%M%S")}.h5')
-
-        # Plot training losses
-        plt.figure(figsize=(12, 5))
-        plt.subplot(1, 2, 1)
-        plt.plot(d_losses, label='Discriminator', alpha=0.7)
-        plt.xlabel('Training Step')
-        plt.ylabel('Loss')
-        plt.title('Discriminator Loss')
-        plt.legend()
-        plt.grid(True, alpha=0.3)
-
-        plt.subplot(1, 2, 2)
-        plt.plot(g_losses, label='Generator', alpha=0.7, color='orange')
-        plt.xlabel('Training Step')
-        plt.ylabel('Loss')
-        plt.title('Generator Loss')
-        plt.legend()
-        plt.grid(True, alpha=0.3)
-
-        plt.tight_layout()
-        plt.savefig(f'./result/training_losses_{int(time.time())}.png', dpi=150)
-        print(f"[saved] Training loss plot -> ./result/training_losses.png")
-        plt.close()
-
-        print("\n" + "=" * 60)
-        print("TRAINING COMPLETE!")
-        print("=" * 60)
-        # return float(tf.reduce_mean(g_losses))
-        return float(tf.reduce_mean(g_losses[-steps_per_epoch:]))
-
-    # ===== TESTING / ANOMALY DETECTION =====
-    if args.mode == 'test':
-
-
-        # Run anomaly detection with patch-level scoring
-        g = load_model('CornData/Ten_Saved_Models/5/generator_20261026_205044.h5',
-                       custom_objects={'mse': tf.keras.losses.MeanSquaredError()})
-        d = load_model('CornData/Ten_Saved_Models/5/discriminator_20261026_205044.h5',
-                       custom_objects={'mse': tf.keras.losses.MeanSquaredError()})
-        score, patch_scores, query, pred, diff = anomaly_detection(raster_files, valid_masks, args, g=g, d=d)
-
-        # Standard visualization (from Playground.py)
-        print("\nGenerating standard visualizations...")
-        # Playground.illustrate(query, pred, diff, base="outputs/")
-
-        # Optional: Extended detailed analysis
-        if args.detailed_analysis:
-            analyze_patch_anomalies_detailed(
-                query, pred, patch_scores, DCGAN.d,
-                output_dir='outputs/detailed_analysis'
-            )
-
+    score(args, raster_files, valid_masks)
     print("\n" + "=" * 70)
     print(" EXECUTION COMPLETE")
     print("=" * 70 + "\n")
+
+
+def train(args, raster_files, valid_masks):
+    print("\nInitializing GAN model...")
+    gan = dcgan.DCGAN(args)
+
+    print("\n" + "=" * 60)
+    print("TRAINING STARTED")
+    print("=" * 60)
+
+    n_samples = raster_files.shape[0]
+    steps_per_epoch = max(1, n_samples // args.batchsize)
+    print(f"Training samples: {n_samples}")
+    print(f"Batch size: {args.batchsize}")
+    print(f"Steps per epoch: {steps_per_epoch}")
+    print(f"Epochs: {args.epoch}")
+    print(f"Total training steps: {args.epoch * steps_per_epoch}\n")
+
+    np.random.seed(args.seed)
+    tf.random.set_seed(args.seed)
+
+    for epoch in range(args.epoch):
+        print(f"\nEpoch {epoch + 1}/{args.epoch}")
+
+        np.random.seed(args.seed + epoch)
+        indices = np.random.permutation(n_samples)
+        X_shuffled = raster_files[indices]
+        masks_shuffled = valid_masks[indices]
+
+        epoch_d, epoch_g = [], []
+        pbar = tqdm(range(steps_per_epoch), desc=f"Epoch {epoch + 1}")
+
+        for step in pbar:
+            start = step * args.batchsize
+            end = min(start + args.batchsize, n_samples)
+
+            d_loss, g_loss = gan.train(X_shuffled[start:end], masks_shuffled[start:end],
+                                       g_steps=args.g_steps)
+            epoch_d.append(float(d_loss))
+            epoch_g.append(float(g_loss))
+            pbar.set_postfix({'D': f'{d_loss:.4f}', 'G': f'{g_loss:.4f}'})
+
+        avg_d, avg_g = np.mean(epoch_d), np.mean(epoch_g)
+        mlflow.log_metric("g_loss", avg_g, step=epoch)
+        mlflow.log_metric("d_loss", avg_d, step=epoch)
+        print(f"Epoch {epoch + 1} complete - Avg D: {avg_d:.4f}, Avg G: {avg_g:.4f}")
+
+    print("\nTraining complete! Saving final models...")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    gan.g.save(f'/path/generator_{stamp}.h5')
+    gan.d.save(f'path/discriminator_{stamp}.h5')
+
+    print("\n" + "=" * 60)
+    print("TRAINING COMPLETE!")
+    print("=" * 60)
+
+
+def score(args, raster_files, valid_masks):
+    g = load_model('path/to/your/saved/generator.h5',
+                   custom_objects={'mse': tf.keras.losses.MeanSquaredError()})
+    d = load_model('path/to/your/saved/discriminator.h5',
+                   custom_objects={'mse': tf.keras.losses.MeanSquaredError()})
+    anomaly_detection(raster_files, valid_masks, args, g=g, d=d)
 
 
 def validate_args(args):
@@ -341,7 +193,7 @@ def validate_args(args):
 
 def build_args(argv=None):
     parser = argparse.ArgumentParser(
-        description='GASP: GAN and Anomaly-based Sampling for generating Pseudo-absences in crop suitability modeling',
+        description='PANDA_GAN: Patch-based Anomaly-driven Pseudo-absence Generation using GAN',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -380,10 +232,6 @@ Examples:
                         help='Number of image channels (default: 19)')
     parser.add_argument('--zdims', type=int, default=50,
                         help='Latent space dimensions (default: 50)')
-
-    # Analysis options
-    parser.add_argument('--detailed_analysis', action='store_true',
-                        help='Run extended analysis with multiple visualizations')
 
     # Legacy parameters (kept for compatibility)
     parser.add_argument('--img_idx', type=int, default=14,
@@ -435,10 +283,10 @@ def objective(trial):
 
 if __name__ == '__main__':
     if len(sys.argv) > 1:
-        mlflow.set_experiment("GAN_single_run")
+        mlflow.set_experiment("PANDA_GAN_single_run")
         main(build_args())
     else:
-        mlflow.set_experiment(f"GASP_optuna/{datetime.now().strftime('%Y%m%d_%H%M')}")
+        mlflow.set_experiment(f"PANDA_GAN_optuna/{datetime.now().strftime('%Y%m%d_%H%M')}")
         study = optuna.create_study(direction="minimize")
         try:
             study.optimize(objective, n_trials=50, catch=(Exception,))
