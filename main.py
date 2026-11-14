@@ -1,84 +1,21 @@
 import traceback
 from datetime import datetime
 import numpy as np
-import cv2
 import argparse
 import sys
 from tqdm import tqdm
-import model
 import dcgan
 import load
 from tensorflow.keras.models import load_model
 import tensorflow as tf
 import mlflow
 import optuna
+from anomalyDetection import anomaly_detection
 
 mlflow.set_experiment("PANDA_GAN")
 
 run_name = f"PANDA_GAN_run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 mlflow.start_run(run_name=run_name)
-
-
-
-
-def anomaly_detection(raster_files, valid_masks, args, g=None, d=None):
-
-    print("\n" + "=" * 60)
-    print("RUNNING ANOMALY DETECTION")
-    print("=" * 60)
-
-    print("Building the model...")
-    detector_model = model.anomaly_detector(args, g=g, d=d)
-
-    print(f"Found {len(raster_files)} raster files")
-
-    all_scores = {}
-
-    for i, (patch, mask) in enumerate(zip(raster_files, valid_masks)):
-        print(f"\n[{i + 1}/{len(raster_files)}] Processing raster {i}")
-
-        # patch is already (H, W, C) float32 — no need to reload
-        x_in = patch.reshape(1, args.imgsize, args.imgsize, args.channels)
-        mask = mask.reshape(1, args.imgsize, args.imgsize, 1)
-
-        print(f"  Input patch shape: {x_in.shape}, mask shape: {mask.shape}")
-
-        score, _ = model.compute_anomaly_score(
-            args=args,
-            model=detector_model,
-            x=x_in,
-            mask=mask,
-            iterations=50,
-            d=d,
-            verbose=1
-        )
-
-        all_scores[i] = score
-        print(f"  Score: {score:.6f}")
-
-    # Rank descending
-    ranked = sorted(all_scores.items(), key=lambda x: x[1], reverse=True)
-    n_select = int(len(ranked) * 0.10)
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-    # Save sorted scores to text file
-    with open(f"anomaly_scores_ranked_{timestamp}.txt", "w") as f:
-        f.write("Rank\tIndex\tScore\n")
-        f.write("-" * 40 + "\n")
-        for rank, (idx, sc) in enumerate(ranked, start=1):
-            f.write(f"{rank}\t{idx}\t{sc:.6f}\n")
-
-    print("Saved ranked scores")
-
-    output_path = f"top-anomalous_patches_{timestamp}.txt"
-    with open(output_path, 'w') as f:
-        for idx, sc in ranked[:n_select]:
-            f.write(f"raster_{idx},{sc:.6f}\n")
-
-    print(f"\nSelected {n_select} / {len(ranked)} most anomalous patches")
-    print(f"Saved to {output_path}")
-    print("=" * 60)
 
 
 def run(args):
@@ -101,7 +38,6 @@ def run(args):
     print("\n" + "=" * 70)
     print(" EXECUTION COMPLETE")
     print("=" * 70 + "\n")
-
 
 def train(args, raster_files, valid_masks):
     print("\nInitializing GAN model...")
@@ -157,14 +93,12 @@ def train(args, raster_files, valid_masks):
     print("TRAINING COMPLETE!")
     print("=" * 60)
 
-
 def score(args, raster_files, valid_masks):
     g = load_model('path/to/your/saved/generator.h5',
                    custom_objects={'mse': tf.keras.losses.MeanSquaredError()})
     d = load_model('path/to/your/saved/discriminator.h5',
                    custom_objects={'mse': tf.keras.losses.MeanSquaredError()})
     anomaly_detection(raster_files, valid_masks, args, g=g, d=d)
-
 
 def validate_args(args):
     """Validate arguments."""
@@ -189,7 +123,6 @@ def validate_args(args):
         raise ValueError(f"epoch must be positive, got {args.epoch}")
     if args.batchsize < 1:
         raise ValueError(f"batchsize must be positive, got {args.batchsize}")
-
 
 def build_args(argv=None):
     parser = argparse.ArgumentParser(
@@ -265,7 +198,6 @@ def main(args):
         traceback.print_exc()
         sys.exit(1)
 
-
 def objective(trial):
     args = build_args([])
     vars(args).update(
@@ -279,7 +211,6 @@ def objective(trial):
         zdims=trial.suggest_categorical("z_dim", [50, 100]),
     )
     return main(args)
-
 
 if __name__ == '__main__':
     if len(sys.argv) > 1:
